@@ -1,0 +1,292 @@
+<title>Invoice register</title>
+<style>
+:root{--bg:#fafaf8;--fg:#1c1c1a;--muted:#6b6b66;--line:#e3e2dc;--card:#fff;--accent:#2f5d50;--shade:rgba(20,20,18,.55);--paper:#e9e8e3}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#151514;--fg:#ecebe6;--muted:#9b9a94;--line:#2c2c2a;--card:#1d1d1b;--accent:#7fb8a6;--shade:rgba(0,0,0,.7);--paper:#262624}}
+:root[data-theme="dark"]{--bg:#151514;--fg:#ecebe6;--muted:#9b9a94;--line:#2c2c2a;--card:#1d1d1b;--accent:#7fb8a6;--shade:rgba(0,0,0,.7);--paper:#262624}
+body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:860px;margin:0 auto;padding:28px 16px 48px}
+h1{font-size:22px;margin:0 0 4px}
+.sub{color:var(--muted);margin:0 0 24px}
+h2{font-size:15px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:28px 0 8px}
+.wrap{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{font-weight:600;font-size:13px;color:var(--muted)}
+tr:last-child td{border-bottom:0}
+td.num,th.num{text-align:right}
+td.act{display:flex;gap:6px}
+a{color:var(--accent)}
+button.dl{font:inherit;font-size:13px;color:var(--accent);background:none;border:1px solid var(--line);border-radius:6px;padding:3px 10px;cursor:pointer}
+button.dl:hover{border-color:var(--accent)}
+button.dl:disabled{opacity:.6;cursor:default}
+.empty{padding:14px 12px;color:var(--muted)}
+.note{color:var(--muted);font-size:13px;margin-top:28px}
+dl{display:grid;grid-template-columns:minmax(120px,200px) 1fr;margin:0;padding:4px 0}
+dt,dd{margin:0;padding:7px 12px;border-bottom:1px solid var(--line)}
+dt{color:var(--muted);font-size:13px}
+dd{white-space:pre-line;overflow-wrap:anywhere}
+dl>:nth-last-child(-n+2){border-bottom:0}
+@media (max-width:520px){dl{grid-template-columns:1fr}dt{border-bottom:0;padding-bottom:0}}
+.viewer{position:fixed;inset:0;background:var(--shade);display:none;flex-direction:column;z-index:10}
+.viewer.on{display:flex}
+.vbar{display:flex;align-items:center;gap:8px;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--line)}
+.vbar strong{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vpages{flex:1;overflow:auto;padding:16px;display:flex;flex-direction:column;align-items:center;gap:16px;background:var(--paper)}
+.vpages canvas{max-width:100%;height:auto;background:#fff;box-shadow:0 1px 6px rgba(0,0,0,.25)}
+.vmsg{color:var(--fg);padding:24px}
+</style>
+<main>
+  <h1 id="title">Invoice register</h1>
+  <p class="sub" id="who">Loading…</p>
+  <h2 id="h-details">Business details</h2>
+  <div class="wrap"><dl id="details"><dd class="empty">Loading…</dd></dl></div>
+  <h2 id="h-clauses">Tax clauses</h2>
+  <div class="wrap"><dl id="clauses"><dd class="empty">Loading…</dd></dl></div>
+  <h2 id="h-invoices">Invoices</h2>
+  <div class="wrap"><table><thead id="th-invoices"></thead><tbody id="invoices"></tbody></table></div>
+  <h2 id="h-quotes">Quotes</h2>
+  <div class="wrap"><table><thead id="th-quotes"></thead><tbody id="quotes"></tbody></table></div>
+  <p class="note" id="note">Managed by say-invoice. Issue and change documents by talking to Claude; this page only shows them. Keep it private — it holds your clients' details.</p>
+</main>
+<div class="viewer" id="viewer" role="dialog" aria-modal="true">
+  <div class="vbar"><strong id="vtitle"></strong><button type="button" class="dl" id="vdl"></button><button type="button" class="dl" id="vclose"></button></div>
+  <div class="vpages" id="vpages"></div>
+</div>
+<script>
+(function () {
+  // Page text per language. The config's "language" picks one; for a language that is not built
+  // in, Claude saves the translations as "register_labels" in the config (any keys below).
+  const TEXT = {
+    en: {title: "Invoice register", by: "Documents issued by {name}.", not_set_up: "Not set up yet — ask Claude to start an invoice.",
+      details: "Business details", clauses: "Tax clauses", invoices: "Invoices", quotes: "Quotes",
+      number: "Number", date: "Date", buyer: "Buyer", total: "Total", pdf: "PDF",
+      open: "Open", download: "Download", downloading: "Downloading…", opening: "Opening…", failed: "Failed — retry",
+      unavailable: "Unavailable here", close: "Close", none: "None yet.", loading: "Loading…", could_not_load: "Could not load.",
+      nothing_saved: "Nothing saved yet. Tell Claude your business name, address and currency.",
+      clauses_none: "None yet. Saved when an item is untaxed (0%).",
+      sign_in: "Sign in as the register's owner to see it.", owner_only: "Could not load the register. Only its owner can open it.",
+      note: "Managed by say-invoice. Issue and change documents by talking to Claude; this page only shows them. Keep it private — it holds your clients' details.",
+      short_name: "Short name", name: "Name", address: "Address", tax_id: "Tax ID", email: "Email", country: "Country",
+      currency: "Currency", payment: "Payment", payment_terms: "Payment terms", quotes_valid: "Quotes valid", days: "{n} days",
+      numbering: "Numbering", numbering_invoices: "Invoices", numbering_quotes: "Quotes", exchange_rate: "Exchange rate",
+      fx_date: "date", logo: "Logo", set: "set", language: "Document language",
+      account_holder: "Account holder", bank: "Bank", iban: "IBAN", swift: "SWIFT/BIC", account_number: "Account no.",
+      routing: "Routing no.", instructions: "Instructions"},
+    hr: {title: "Registar računa", by: "Dokumenti koje izdaje {name}.", not_set_up: "Još nije postavljeno — zamoli Claudea da započne račun.",
+      details: "Podaci o poslovanju", clauses: "Porezne napomene", invoices: "Računi", quotes: "Ponude",
+      number: "Broj", date: "Datum", buyer: "Kupac", total: "Ukupno", pdf: "PDF",
+      open: "Otvori", download: "Preuzmi", downloading: "Preuzimanje…", opening: "Otvaranje…", failed: "Nije uspjelo — pokušaj ponovno",
+      unavailable: "Ovdje nije dostupno", close: "Zatvori", none: "Još nema.", loading: "Učitavanje…", could_not_load: "Učitavanje nije uspjelo.",
+      nothing_saved: "Još ništa nije spremljeno. Reci Claudeu naziv, adresu i valutu.",
+      clauses_none: "Još nema. Sprema se kad stavka nije oporeziva (0 %).",
+      sign_in: "Prijavi se kao vlasnik registra da ga vidiš.", owner_only: "Registar se nije mogao učitati. Može ga otvoriti samo vlasnik.",
+      note: "Vodi ga say-invoice. Dokumente izdaješ i mijenjaš u razgovoru s Claudeom; ova stranica ih samo prikazuje. Drži je privatnom — sadrži podatke tvojih klijenata.",
+      short_name: "Skraćeni naziv", name: "Naziv", address: "Adresa", tax_id: "OIB", email: "E-pošta", country: "Država",
+      currency: "Valuta", payment: "Plaćanje", payment_terms: "Rok plaćanja", quotes_valid: "Valjanost ponude", days: "{n} dana",
+      numbering: "Numeriranje", numbering_invoices: "Računi", numbering_quotes: "Ponude", exchange_rate: "Tečaj",
+      fx_date: "datum", logo: "Logotip", set: "postavljen", language: "Jezik dokumenata",
+      account_holder: "Vlasnik računa", bank: "Banka", iban: "IBAN", swift: "SWIFT/BIC", account_number: "Broj računa",
+      routing: "Routing no.", instructions: "Upute"}
+  };
+  let cfg = {}, lang = "en", T = TEXT.en;
+  const $ = id => document.getElementById(id);
+  const fill = (s, v) => String(s).replace(/\{(\w+)\}/g, (_, k) => v[k] == null ? "" : v[k]);
+  function setLanguage(c) {
+    lang = String(c.language || "en").toLowerCase();
+    T = Object.assign({}, TEXT.en, TEXT[lang] || {}, c.register_labels || {});
+    document.documentElement.lang = lang;
+    for (const k of ["title", "note"]) $(k).textContent = T[k];
+    for (const k of ["details", "clauses", "invoices", "quotes"]) $("h-" + k).textContent = T[k];
+    $("vclose").textContent = T.close; $("vdl").textContent = T.download;
+    for (const col of ["invoices", "quotes"]) {
+      const head = $("th-" + col); head.textContent = "";
+      const tr = document.createElement("tr");
+      for (const [k, cls] of [["number"], ["date"], ["buyer"], ["total", "num"], ["pdf"]]) {
+        const th = document.createElement("th"); th.textContent = T[k]; if (cls) th.className = cls; tr.appendChild(th);
+      }
+      head.appendChild(tr);
+    }
+  }
+  function locale() { try { return Intl.getCanonicalLocales(lang)[0]; } catch (e) { return undefined; } }
+  function fmtDate(s) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ""));
+    if (!m) return s || "";
+    // Croatian is written without spaces: 30.11.2026. (Intl gives "30. 11. 2026.")
+    if (lang === "hr") return (+m[3]) + "." + (+m[2]) + "." + m[1] + ".";
+    try {
+      return new Intl.DateTimeFormat(locale(), {day: "numeric", month: "numeric", year: "numeric", timeZone: "UTC"})
+        .format(new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])));
+    } catch (e) { return s; }
+  }
+  function fmt(total, cur) {
+    const n = Number(total);
+    let s = "";
+    if (isFinite(n)) { try { s = n.toLocaleString(locale(), {minimumFractionDigits: 2, maximumFractionDigits: 2}); } catch (e) { s = n.toFixed(2); } }
+    return s + " " + (cur || "");
+  }
+  function cell(tr, text, cls) { const td = document.createElement("td"); td.textContent = text == null ? "" : String(text); if (cls) td.className = cls; tr.appendChild(td); return td; }
+  function empty(tbody, msg) { tbody.textContent = ""; const tr = document.createElement("tr"); const td = cell(tr, msg, "empty"); td.colSpan = 5; tbody.appendChild(tr); }
+
+  // PDFs live in the asset store. /_blob/ links cannot be opened from the artifact frame, so
+  // "Open" fetches the file and draws it here with pdf.js; "Download" hands it to the viewer
+  // through the downloads capability.
+  let downloads;
+  claude.use("downloads").then(d => { downloads = d; });
+  async function fetchPdf(id) {
+    const res = await fetch("/_blob/" + id);
+    if (!res.ok) throw new Error("fetch " + res.status);
+    return res.blob();
+  }
+  async function save(id, number, blob) {
+    if (!downloads) throw Object.assign(new Error("unavailable"), {code: "unavailable"});
+    const name = String(number).replace(/[^\w.-]+/g, "-") + ".pdf";
+    await downloads.save({filename: name, data: blob || await fetchPdf(id)});
+  }
+  let pdfjs;
+  function loadPdfjs() {
+    if (pdfjs) return pdfjs;
+    pdfjs = new Promise((resolve, reject) => {
+      const s = document.createElement("script");
+      s.src = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js";
+      s.onload = () => {
+        const lib = window.pdfjsLib;
+        if (!lib) return reject(new Error("pdf.js"));
+        lib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+        resolve(lib);
+      };
+      s.onerror = () => { pdfjs = null; reject(new Error("pdf.js")); };
+      document.head.appendChild(s);
+    });
+    return pdfjs;
+  }
+  let current = null;
+  function closeViewer() { $("viewer").classList.remove("on"); $("vpages").textContent = ""; current = null; }
+  $("vclose").addEventListener("click", closeViewer);
+  document.addEventListener("keydown", e => { if (e.key === "Escape" && current) closeViewer(); });
+  $("vdl").addEventListener("click", async () => {
+    if (!current) return;
+    const b = $("vdl"); b.disabled = true;
+    try { await save(current.id, current.number, current.blob); b.textContent = T.download; }
+    catch (e) { b.textContent = e && e.code === "declined" ? T.download : e && e.code === "unavailable" ? T.unavailable : T.failed; }
+    finally { b.disabled = false; }
+  });
+  async function openViewer(id, number) {
+    const pages = $("vpages");
+    current = {id, number, blob: null};
+    $("vtitle").textContent = number; $("vdl").textContent = T.download;
+    pages.textContent = "";
+    const msg = document.createElement("div"); msg.className = "vmsg"; msg.textContent = T.loading; pages.appendChild(msg);
+    $("viewer").classList.add("on");
+    const mine = current;
+    try {
+      const [lib, blob] = await Promise.all([loadPdfjs(), fetchPdf(id)]);
+      if (current !== mine) return;
+      mine.blob = blob;
+      const doc = await lib.getDocument({data: new Uint8Array(await blob.arrayBuffer())}).promise;
+      pages.textContent = "";
+      const width = Math.min(pages.clientWidth - 32, 900), ratio = window.devicePixelRatio || 1;
+      for (let i = 1; i <= doc.numPages; i++) {
+        if (current !== mine) return;
+        const page = await doc.getPage(i);
+        const base = page.getViewport({scale: 1}), vp = page.getViewport({scale: width / base.width * ratio});
+        const c = document.createElement("canvas");
+        c.width = vp.width; c.height = vp.height; c.style.width = (vp.width / ratio) + "px";
+        pages.appendChild(c);
+        await page.render({canvasContext: c.getContext("2d"), viewport: vp}).promise;
+      }
+    } catch (e) {
+      if (current === mine) msg.textContent = T.could_not_load, pages.textContent = "", pages.appendChild(msg);
+    }
+  }
+  function actionButton(label, onClick) {
+    const b = document.createElement("button");
+    b.type = "button"; b.className = "dl"; b.textContent = label;
+    b.addEventListener("click", () => onClick(b));
+    return b;
+  }
+
+  const snaps = {};
+  function renderRows(col) {
+    const tbody = $(col), snap = snaps[col];
+    if (!snap) return;
+    tbody.textContent = "";
+    if (!snap.docs.length) return empty(tbody, T.none);
+    for (const d of snap.docs) {
+      const r = d.data() || {};
+      const number = r.number || d.id;
+      const tr = document.createElement("tr");
+      cell(tr, number); cell(tr, fmtDate(r.issue_date)); cell(tr, r.buyer); cell(tr, fmt(r.total, r.currency), "num");
+      const td = cell(tr, "", "act");
+      const id = r.pdf && r.pdf.id;
+      if (typeof id === "string" && /^[0-9a-f]{32}$/.test(id)) {
+        td.appendChild(actionButton(T.open, () => openViewer(id, number)));
+        td.appendChild(actionButton(T.download, async b => {
+          b.disabled = true; b.textContent = T.downloading;
+          try { await save(id, number); b.textContent = T.download; }
+          catch (e) { b.textContent = e && e.code === "declined" ? T.download : e && e.code === "unavailable" ? T.unavailable : T.failed; }
+          finally { b.disabled = false; }
+        }));
+      }
+      tbody.appendChild(tr);
+    }
+  }
+  function dl(el, rows, msg) {
+    el.textContent = "";
+    rows = rows.filter(r => r[1] != null && String(r[1]).trim() !== "");
+    if (!rows.length) { const dd = document.createElement("dd"); dd.className = "empty"; dd.textContent = msg; el.appendChild(dd); return; }
+    for (const [k, v] of rows) {
+      const dt = document.createElement("dt"); dt.textContent = k;
+      const dd = document.createElement("dd"); dd.textContent = String(v);
+      el.append(dt, dd);
+    }
+  }
+  function lines(v) { return Array.isArray(v) ? v.filter(Boolean).join("\n") : v; }
+  function kv(o) { return o && typeof o === "object" ? Object.entries(o).filter(([, v]) => v !== "" && v != null).map(([k, v]) => (T[k] || k.replace(/_/g, " ")) + ": " + lines(v)).join("\n") : o; }
+  function details(c) {
+    const i = c.issuer || {}, d = c.defaults || {}, n = c.numbering || {}, f = c.fx_rule;
+    dl($("details"), [
+      [T.short_name, i.short_name], [T.name, i.name], [T.address, lines(i.address)],
+      [c.tax_id_label || T.tax_id, i.tax_id], [T.email, i.email], [T.country, c.country],
+      [T.currency, c.currency], [T.language, c.language], [T.payment, kv(c.payment)],
+      [T.payment_terms, d.payment_terms_days != null ? fill(T.days, {n: d.payment_terms_days}) : ""],
+      [T.quotes_valid, d.quote_valid_days != null ? fill(T.days, {n: d.quote_valid_days}) : ""],
+      [T.numbering, [n.invoice && T.numbering_invoices + ": " + n.invoice, n.quote && T.numbering_quotes + ": " + n.quote].filter(Boolean).join("\n")],
+      [T.exchange_rate, f ? [f.source || f.provider, f.date_basis && T.fx_date + ": " + f.date_basis.replace(/_/g, " "), f.legal_basis].filter(Boolean).join("\n") : ""],
+      [T.logo, i.logo ? T.set : ""],
+    ], T.nothing_saved);
+  }
+
+  const who = $("who");
+  setLanguage(cfg);
+  const timer = setTimeout(() => { who.textContent = T.owner_only; }, 10000);
+  claude.use("db").then(db => {
+    if (!db) { clearTimeout(timer); who.textContent = T.sign_in; return; }
+    // Live: the config changes while the user sets things up in a chat.
+    db.doc("meta/config").onSnapshot(s => {
+      clearTimeout(timer);
+      cfg = ((s && s.exists !== false && s.data()) || {}).config || {};
+      setLanguage(cfg);
+      details(cfg);
+      const name = cfg.issuer && (cfg.issuer.short_name || cfg.issuer.name);
+      who.textContent = name ? fill(T.by, {name}) : T.not_set_up;
+      renderRows("invoices"); renderRows("quotes"); renderClauses();
+    }, () => { clearTimeout(timer); who.textContent = T.could_not_load; });
+    let clauseSnap = null;
+    function renderClauses() {
+      if (!clauseSnap) return;
+      dl($("clauses"), clauseSnap.docs.map(d => {
+        const md = (d.data() || {}).md || "";
+        const t = /^title:\s*(.+)$/m.exec(md), b = /^legal_basis:\s*(.+)$/m.exec(md);
+        return [t ? t[1] : d.id, b ? b[1] : md.replace(/^---[\s\S]*?---\s*/, "").trim()];
+      }), T.clauses_none);
+    }
+    db.collection("clauses").onSnapshot(snap => { clauseSnap = snap; renderClauses(); },
+      () => dl($("clauses"), [], T.could_not_load));
+    for (const col of ["invoices", "quotes"]) {
+      empty($(col), T.loading);
+      db.collection(col).orderBy("number", "desc").onSnapshot(snap => { snaps[col] = snap; renderRows(col); },
+        () => empty($(col), T.could_not_load));
+    }
+  });
+})();
+</script>

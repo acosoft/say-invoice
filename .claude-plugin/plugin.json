@@ -1,0 +1,18 @@
+{
+  "name": "say-invoice",
+  "version": "0.7.1",
+  "description": "Talk your way to an invoice. Create invoices and quotes in conversation, render them to PDF (in any language), and keep them as plain files in your own folder.",
+  "author": {
+    "name": "Aleksandar Zgonjan"
+  },
+  "homepage": "https://github.com/acosoft/say-invoice",
+  "repository": "https://github.com/acosoft/say-invoice",
+  "license": "MIT",
+  "keywords": [
+    "invoice",
+    "quote",
+    "billing",
+    "freelancer",
+    "pdf"
+  ]
+}
