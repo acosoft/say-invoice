@@ -1,7 +1,7 @@
 {
   "name": "say-invoice",
-  "version": "0.7.1",
-  "description": "Talk your way to an invoice. Create invoices and quotes in conversation, render them to PDF (in any language), and keep them as plain files in your own folder.",
+  "version": "0.9.0",
+  "description": "Talk your way to an invoice. Create invoices and quotes in conversation, render them to PDF (in any language), and keep them in a private register in your Claude account — the same in Claude Code and on claude.ai.",
   "author": {
     "name": "Aleksandar Zgonjan"
   },

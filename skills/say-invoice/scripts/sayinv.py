@@ -5,35 +5,39 @@ The conversation (Claude) decides *what* goes on a document; this script makes t
 mechanical parts deterministic: the next number, the arithmetic, the checks and
 the PDF. Standard library only.
 
-Workspace layout (the folder the user runs Claude Code in):
+The engine keeps no state. The user's record is the register artifact (see
+references/register.md); for each operation Claude reads what it needs from the register,
+writes it to a job file, runs one command and writes the result back. A job file holds:
 
-    say-invoice.json          config (issuer, payment details, numbering, ...)
-    clauses/<id>.md           reusable tax clauses (e.g. VAT exemption wording)
-    templates/document.html   the user's own copy of the PDF template, free to edit
-    drafts/                   work in progress, safe to delete
-    <YYYY>/invoices/<no>.json + .pdf
-    <YYYY>/quotes/<no>.json   + .pdf
+    {
+      "config":    {...},                       # meta/config.config
+      "counters":  {"invoice": {"2026": 3}},    # meta/config.counters (for issue/next-number)
+      "clauses":   {"<id>": "<md text>"},       # only the clauses the items use
+      "template":  {"html": "...", ...},        # meta/template, if the user has their own
+      "logo":      "data:image/png;base64,...", # meta/logo, if set
+      "draft":     {...},                       # totals / preview / issue
+      "document":  {...},                       # render / from-quote: an issued document
+      "documents": [{...}, ...],                # items: earlier issued documents
+      "numbers":   ["INV-2026-0001", ...]       # only to seed counters in an older register
+    }
 
-One year is one folder: a fiscal year can be archived or handed over on its own.
+Every command prints JSON; nothing is written except the PDF named by --out.
 
 Commands (run `sayinv.py <command> -h` for options):
 
-    setup         create the workspace (config + folders) in the current folder
-    status        what is configured, what is still missing
+    status        what is configured, what is missing, browser and template state
     missing       what is still missing, as numbered steps for a step-by-step setup
     labels        every document label (English text) and which ones the language still lacks
-    config set    set one config value, validated (issuer.name, currency, payment.iban, ...)
-    template      which PDF template is in use; --copy puts an editable copy in the workspace
+    config set    validate one config value and print the updated config
+    template      the template in use and its drift; --print-plugin prints the shipped one
     next-number   the number the next invoice/quote would get
-    fx            exchange rate from the ECB reference rates
-    totals        compute totals of a draft (no files written)
-    preview       render a draft to drafts/<name>.pdf with a DRAFT watermark
-    issue         assign the number, freeze the data, write JSON + PDF
-    from-quote    start an invoice draft from an issued quote
-    render        re-render the PDF of an issued document from its JSON
-    list          list issued documents
-    export        dump config, clauses and issued documents as one JSON bundle
-    import        load such a bundle into a workspace (claude.ai chat, ledger files)
+    fx            exchange rate from a built-in provider (ECB, HNB)
+    totals        compute totals of a draft
+    preview       render a draft PDF with a DRAFT watermark
+    issue         assign the number, freeze the data, render the PDF
+    from-quote    an invoice draft from an issued quote
+    render        re-render the PDF of an issued document
+    items         items used before, from earlier documents
 """
 
 from __future__ import annotations
@@ -56,11 +60,8 @@ import xml.etree.ElementTree as ET
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 
-CONFIG_NAME = "say-invoice.json"
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 TEMPLATE = PLUGIN_ROOT / "templates" / "document.html"   # shipped with the plugin
-TEMPLATE_REL = "templates/document.html"                 # the user's own copy, in the workspace
-TEMPLATE_STAMP_REL = "templates/.source.json"            # which shipped template it was copied from
 FOLDERS = {"invoice": "invoices", "quote": "quotes"}
 DEFAULT_NUMBERING = {"invoice": "INV-{YYYY}-{NNNN}", "quote": "Q-{YYYY}-{NNNN}"}
 CENT = Decimal("0.01")
@@ -171,14 +172,6 @@ def parse_date(s: str, field: str) -> dt.date:
         die(f"{field}: '{s}' is not a date in YYYY-MM-DD form")
 
 
-def find_root(start: Path) -> Path:
-    for p in [start, *start.parents]:
-        if (p / CONFIG_NAME).is_file():
-            return p
-    die(f"No {CONFIG_NAME} found in {start} or any parent folder. "
-        "Run 'setup' in the folder where the invoices should live.")
-
-
 def load_json(path: Path) -> dict:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -188,26 +181,41 @@ def load_json(path: Path) -> dict:
         die(f"{path} is not valid JSON: {e}")
 
 
-def write_json(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+def load_job(path: str) -> dict:
+    """The job file Claude wrote for this command. A config that is still wrapped as the
+    register stores it ({schema, config, ...}) is unwrapped."""
+    job = load_json(Path(path))
+    if not isinstance(job, dict):
+        die("The job file must hold a JSON object")
+    cfg = job.get("config")
+    if isinstance(cfg, dict) and isinstance(cfg.get("config"), dict) and "schema" in cfg:
+        job.setdefault("counters", cfg.get("counters") or {})
+        cfg = cfg["config"]
+    if not isinstance(cfg, dict):
+        die("The job has no 'config' object (meta/config.config from the register)")
+    job["config"] = cfg
+    return job
 
 
-def load_config(root: Path) -> dict:
-    return load_json(root / CONFIG_NAME)
+def job_part(job: dict, key: str, what: str) -> dict:
+    v = job.get(key)
+    if not isinstance(v, dict):
+        die(f"The job has no '{key}' object ({what})")
+    return v
 
 
 # ------------------------------------------------------------------------- clauses
 
-def read_clause(root: Path, clause_id: str) -> dict:
-    """clauses/<id>.md: optional '---' frontmatter (key: value), then the printed text."""
+def read_clause(clauses: dict, clause_id: str) -> dict:
+    """A clause's markdown: optional '---' frontmatter (key: value), then the printed text."""
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", clause_id or ""):
         die(f"tax_clause '{clause_id}' must be a lowercase slug like 'eu-reverse-charge'")
-    path = root / "clauses" / f"{clause_id}.md"
-    if not path.is_file():
-        die(f"tax_clause '{clause_id}' has no file {path.relative_to(root)}. "
-            "Create it (with its legal basis) before using it.")
-    raw = path.read_text(encoding="utf-8")
+    raw = clauses.get(clause_id)
+    if isinstance(raw, dict):
+        raw = raw.get("md")
+    if not isinstance(raw, str):
+        die(f"tax_clause '{clause_id}' is not in the job. Read clauses/{clause_id} from the "
+            "register, or create it (with its legal basis) before using it.")
     meta: dict = {}
     body = raw
     m = re.match(r"^---\n(.*?)\n---\n?(.*)$", raw, re.S)
@@ -219,7 +227,7 @@ def read_clause(root: Path, clause_id: str) -> dict:
         body = m.group(2)
     text = body.strip()
     if not text:
-        die(f"{path.relative_to(root)} has no text to print on the document")
+        die(f"clause '{clause_id}' has no text to print on the document")
     return {"id": clause_id, "text": text, **meta}
 
 
@@ -245,41 +253,45 @@ def format_number(pattern: str, seq: int, year: int) -> str:
     return re.sub(r"\{(N+)\}", lambda m: str(seq).zfill(len(m.group(1))), out)
 
 
-def year_folder(root: Path, doc_type: str, year: int) -> Path:
-    """Issued documents live in <YYYY>/<type>/, so one fiscal year is one folder."""
-    return root / f"{year:04d}" / FOLDERS[doc_type]
+def counter_key(pattern: str, year: int) -> str:
+    """Counters are kept per year when the pattern restarts every year, else under "all"."""
+    return str(year) if number_regex(pattern)[1] else "all"
 
 
-def type_folders(root: Path, doc_type: str) -> list[Path]:
-    """Every year's folder for this document type, oldest first."""
-    return sorted(p / FOLDERS[doc_type] for p in root.glob("[0-9][0-9][0-9][0-9]")
-                  if (p / FOLDERS[doc_type]).is_dir())
-
-
-def issued_docs(root: Path, doc_type: str) -> list[dict]:
-    docs = []
-    for folder in type_folders(root, doc_type):
-        for p in sorted(folder.glob("*.json")):
-            d = load_json(p)
-            d["_path"] = str(p.relative_to(root))
-            docs.append(d)
-    return docs
-
-
-def next_number(root: Path, cfg: dict, doc_type: str, issue_date: dt.date) -> str:
-    pattern = cfg.get("numbering", {}).get(doc_type) or DEFAULT_NUMBERING[doc_type]
+def seed_from_numbers(pattern: str, numbers: list, doc_type: str) -> dict:
+    """Counters for a register that predates them, from the numbers already issued."""
     rx, per_year = number_regex(pattern)
-    seqs = []
-    for d in issued_docs(root, doc_type):
-        m = rx.match(str(d.get("number", "")))
+    out: dict = {}
+    for n in numbers or []:
+        m = rx.match(str(n))
         if not m:
             continue
         if per_year:
-            y = d.get("issue_date", "")[:4]
-            if y != f"{issue_date.year:04d}":
-                continue
-        seqs.append(int(m.group("seq")))
-    return format_number(pattern, (max(seqs) + 1) if seqs else 1, issue_date.year)
+            y = m.groupdict().get("y4") or (m.groupdict().get("y2") and "20" + m.group("y2"))
+            key = str(y)
+        else:
+            key = "all"
+        out[key] = max(out.get(key, 0), int(m.group("seq")))
+    return out
+
+
+def next_number(job: dict, doc_type: str, issue_date: dt.date) -> tuple[str, dict]:
+    """The next number and the counters to write back with it (in the same atomic write)."""
+    cfg = job["config"]
+    pattern = cfg.get("numbering", {}).get(doc_type) or DEFAULT_NUMBERING[doc_type]
+    counters = json.loads(json.dumps(job.get("counters") or {}))
+    mine = counters.get(doc_type)
+    if mine is None:
+        if "numbers" not in job:
+            die(f"The register has no '{doc_type}' counter yet. If it already holds issued "
+                f"{FOLDERS[doc_type]}, put their numbers in the job as \"numbers\" (once, to "
+                "seed the counter); for a new register pass \"numbers\": [].")
+        mine = seed_from_numbers(pattern, job.get("numbers"), doc_type)
+    key = counter_key(pattern, issue_date.year)
+    seq = int(mine.get(key, 0)) + 1
+    mine[key] = seq
+    counters[doc_type] = mine
+    return format_number(pattern, seq, issue_date.year), counters
 
 
 # ---------------------------------------------------------------------------- fx
@@ -289,17 +301,11 @@ ECB_90D = "https://www.ecb.europa.eu/stats/eurofxref/eurofxref-hist-90d.xml"
 
 
 def fetch(url: str) -> bytes:
-    """urllib first; fall back to curl (some Python installs lack CA certificates)."""
     try:
         with urllib.request.urlopen(url, timeout=20) as r:
             return r.read()
-    except Exception as first:
-        curl = shutil.which("curl")
-        if curl:
-            r = subprocess.run([curl, "-fsSL", "--max-time", "20", url], capture_output=True)
-            if r.returncode == 0 and r.stdout:
-                return r.stdout
-        die(f"Could not fetch {url}: {first}")
+    except Exception as e:
+        die(f"Could not fetch {url}: {e}")
 
 
 def ecb_rates(on: dt.date | None) -> tuple[str, dict]:
@@ -446,7 +452,7 @@ def fill_defaults(doc: dict, cfg: dict, today: dt.date) -> dict:
     return doc
 
 
-def validate(doc: dict, root: Path, draft: bool = False) -> list[dict]:
+def validate(doc: dict, job: dict, draft: bool = False) -> list[dict]:
     """Problems that block issuing. A draft (preview) may still lack seller, buyer and payment
     data; those places stay empty and are reported as "missing" instead."""
     problems = []
@@ -500,7 +506,7 @@ def validate(doc: dict, root: Path, draft: bool = False) -> list[dict]:
     clause_ids = {it.get("tax_clause") for it in items if it.get("tax_clause")}
     for c in sorted(clause_ids):
         try:
-            read_clause(root, c)
+            read_clause(job.get("clauses") or {}, c)
         except UserError as e:
             problems.append(str(e))
     if not problems:
@@ -602,27 +608,41 @@ def buyer_lines(p: dict, tax_label: str) -> list[str]:
     return out + ([esc(ids)] if ids else [])
 
 
-def logo_html(root: Path, issuer: dict) -> str:
-    logo = issuer.get("logo")
+def logo_html(job: dict, issuer: dict) -> str:
+    """The logo from the job ("logo": a data: URI, from meta/logo in the register). An
+    issuer.logo that is itself a data: URI works too."""
+    if not issuer.get("logo"):
+        return ""  # no logo on this document (an issued one keeps what it had at issue time)
+    logo = job.get("logo")
+    if isinstance(logo, dict):
+        logo = logo.get("data_uri")
+    if not logo and str(issuer.get("logo") or "").startswith("data:"):
+        logo = issuer["logo"]
     if not logo:
-        return ""
-    path = (root / logo) if not Path(logo).is_absolute() else Path(logo)
-    if not path.is_file():
-        die(f"Logo file not found: {logo}")
-    mime = mimetypes.guess_type(path.name)[0] or "image/png"
-    data = base64.b64encode(path.read_bytes()).decode()
-    return f'<img class="logo" src="data:{mime};base64,{data}" alt="">'
+        die("The document has a logo but the job does not: read meta/logo from the register "
+            "and put its data_uri in the job as \"logo\"")
+    if not re.fullmatch(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+", logo):
+        die("logo must be a data:image/...;base64,... URI")
+    return f'<img class="logo" src="{esc(logo)}" alt="">'
 
 
-def template_path(root: Path) -> Path:
-    """The workspace's own copy if it has one, otherwise the template shipped with the plugin.
-    A plugin update replaces only the shipped one, so edits to the copy survive it."""
-    own = root / TEMPLATE_REL
-    return own if own.is_file() else TEMPLATE
+def logo_data_uri(path: str) -> str:
+    """A logo file the user gave, as the data: URI the register keeps."""
+    p = Path(path)
+    if not p.is_file():
+        die(f"Logo file not found: {path}")
+    mime = mimetypes.guess_type(p.name)[0] or "image/png"
+    if not mime.startswith("image/"):
+        die(f"{path} is not an image")
+    return f"data:{mime};base64,{base64.b64encode(p.read_bytes()).decode()}"
 
 
-def sha256_of(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def plugin_template() -> str:
+    return TEMPLATE.read_text(encoding="utf-8")
 
 
 def plugin_version() -> str:
@@ -633,68 +653,53 @@ def plugin_version() -> str:
         return ""
 
 
-def stamp_template(root: Path, source: str) -> None:
-    """Record where the workspace's copy came from: its own hash (to see later edits) and the
-    hash of the template the plugin shipped at that moment (to see plugin-side changes)."""
-    write_json(root / TEMPLATE_STAMP_REL,
-               {"source": source, "sha256": sha256_of(root / TEMPLATE_REL),
-                "plugin_template_sha256": sha256_of(TEMPLATE),
-                "plugin_version": plugin_version(), "written": dt.date.today().isoformat()})
+def own_template(job: dict) -> dict | None:
+    """The user's own template from the job (meta/template), or None for the plugin's. A
+    string is taken as the HTML itself."""
+    t = job.get("template")
+    if not t:
+        return None
+    if isinstance(t, str):
+        t = {"html": t}
+    if not isinstance(t, dict) or not isinstance(t.get("html"), str) or not t["html"].strip():
+        die("job 'template' must be meta/template from the register, with its 'html'")
+    if t.get("sha256") and sha256_text(t["html"]) != t["sha256"]:
+        die("The register's template does not match its sha256: the entry is broken. Render "
+            "with the plugin's template (leave 'template' out of the job) and tell the user.")
+    return t
 
 
-def copy_template(root: Path) -> Path:
-    """Copy the shipped template into the workspace and record what it was copied from."""
-    own = root / TEMPLATE_REL
-    own.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(TEMPLATE, own)
-    stamp_template(root, "plugin")
-    return own
+def template_text(job: dict) -> str:
+    t = own_template(job)
+    return t["html"] if t else plugin_template()
 
 
-def write_template(root: Path, html: str, source: str) -> Path:
-    """Install a template that came from outside the plugin (an export bundle, the chat
-    register). Same place as the copy, so rendering picks it up unchanged."""
-    own = root / TEMPLATE_REL
-    own.parent.mkdir(parents=True, exist_ok=True)
-    own.write_text(html, encoding="utf-8")
-    stamp_template(root, source)
-    return own
+def placeholders_in(text: str) -> set:
+    return set(re.findall(r"\{\{(\w+)\}\}", text))
 
 
-def placeholders_in(path: Path) -> set:
-    return set(re.findall(r"\{\{(\w+)\}\}", path.read_text(encoding="utf-8")))
-
-
-def template_state(root: Path) -> dict:
-    """Which template renders this workspace's documents, whether the user changed it, and
-    whether the plugin has since shipped a different one. Nothing is ever overwritten here."""
-    own = root / TEMPLATE_REL
-    if not own.is_file():
-        return {"in_use": "plugin", "path": str(TEMPLATE),
-                "hint": "run 'template --copy' to get an editable copy in the workspace"}
-    stamp = {}
-    if (root / TEMPLATE_STAMP_REL).is_file():
-        try:
-            stamp = json.loads((root / TEMPLATE_STAMP_REL).read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
-            pass
-    state = {"in_use": "workspace", "path": str(own),
-             "source": stamp.get("source", "unknown"),
-             "from_plugin_version": stamp.get("plugin_version", ""),
-             "edited_since": bool(stamp.get("sha256")) and sha256_of(own) != stamp["sha256"],
+def template_state(job: dict) -> dict:
+    """Which template renders the documents and whether the plugin has since shipped a
+    different one than the user's copy was made from. Nothing is ever overwritten here."""
+    shipped = plugin_template()
+    t = own_template(job)
+    if not t:
+        return {"in_use": "plugin", "plugin_template_sha256": sha256_text(shipped),
+                "plugin_version": plugin_version()}
+    state = {"in_use": "register", "sha256": sha256_text(t["html"]),
+             "from_plugin_version": t.get("plugin_version", ""),
              "plugin_ships_a_newer_template":
-                 stamp.get("source") == "plugin"
-                 and bool(stamp.get("plugin_template_sha256"))
-                 and stamp["plugin_template_sha256"] != sha256_of(TEMPLATE)}
-    missing = placeholders_in(TEMPLATE) - placeholders_in(own)
+                 bool(t.get("plugin_template_sha256"))
+                 and t["plugin_template_sha256"] != sha256_text(shipped)}
+    missing = placeholders_in(shipped) - placeholders_in(t["html"])
     if missing:
         state["missing_placeholders"] = sorted(missing)
-        state["warning"] = ("the copy has no place for data the plugin now renders; add these "
-                            "placeholders to it, or start over from the shipped template")
+        state["warning"] = ("the user's template has no place for data the plugin now renders; "
+                            "add these placeholders to it, or start over from the shipped one")
     return state
 
 
-def build_html(doc: dict, root: Path, cfg: dict, draft: bool) -> str:
+def build_html(doc: dict, job: dict, cfg: dict, draft: bool) -> str:
     t = compute(doc)
     cur = doc["currency"]
     issuer, payment = doc["seller"]["issuer"], doc["seller"]["payment"]
@@ -778,7 +783,7 @@ def build_html(doc: dict, root: Path, cfg: dict, draft: bool) -> str:
         c = it.get("tax_clause")
         if c and c not in seen:
             seen.add(c)
-            paras.append(lines_html(read_clause(root, c)["text"]))
+            paras.append(lines_html(read_clause(job.get("clauses") or {}, c)["text"]))
     for f in doc.get("fx", []):
         if f"{str(f['from']).upper()}->{str(f['to']).upper()}" in t["fx_used"]:
             paras.append(esc(f"{L('exchange_rate')}: 1 {f['from']} = {f['rate']} {f['to']} "
@@ -802,7 +807,7 @@ def build_html(doc: dict, root: Path, cfg: dict, draft: bool) -> str:
         "l_amount": esc(L("amount")),
         "title": esc(f"{title} {doc.get('number') or draft_word}"),
         "watermark": f'<div class="watermark">{esc(draft_word)}</div>' if draft else "",
-        "logo": logo_html(root, issuer),
+        "logo": logo_html(job, issuer),
         # header shows the short trading name; the full legal name stays in the footer
         "issuer_name": esc(issuer.get("short_name") or issuer.get("name")),
         "issuer_lines": "<br>".join(issuer_lines(issuer, tax_label)),
@@ -822,7 +827,7 @@ def build_html(doc: dict, root: Path, cfg: dict, draft: bool) -> str:
                                        ids_line(issuer, tax_label)] if v)),
             esc(cfg.get("footer", ""))] if x),
     }
-    out = template_path(root).read_text(encoding="utf-8")
+    out = template_text(job)
     for k, v in repl.items():
         out = out.replace("{{" + k + "}}", v)
     return out
@@ -897,9 +902,9 @@ PAYMENT_KEYS = ["account_holder", "bank", "iban", "swift", "account_number", "ro
 SETTABLE = {
     "issuer.short_name": "text", "issuer.name": "text", "issuer.address": "lines",
     "issuer.tax_id": "text", "issuer.email": "text", "issuer.phone": "text",
-    "issuer.website": "text", "issuer.logo": "text",
+    "issuer.website": "text",
     "tax_id_label": "text", "tax_name": "text", "language": "text", "footer": "text",
-    "date_format": "text", "country": "country", "currency": "currency", "git": "git",
+    "date_format": "text", "country": "country", "currency": "currency",
     "defaults.payment_terms_days": "days", "defaults.quote_valid_days": "days",
     "numbering.invoice": "pattern", "numbering.quote": "pattern",
 }
@@ -954,10 +959,6 @@ def coerce_setting(field: str, kind: str, values: list[str]):
         if not re.fullmatch(r"[A-Za-z]{2}", joined):
             die(f"{field}: give the two-letter country code, not '{joined}'")
         return joined.upper()
-    if kind == "git":
-        if joined not in ("ask", "never"):
-            die(f"{field}: use 'ask' or 'never', not '{joined}'")
-        return joined
     if kind == "pattern":
         number_regex(joined)  # raises if the pattern has no {N...} counter
         return joined
@@ -1003,91 +1004,72 @@ def show_placeholders(html_text: str) -> str:
     return html_text.replace(PH_OPEN, '<span class="ph">[').replace(PH_CLOSE, "]</span>")
 
 
-def prepared(args, root: Path, cfg: dict) -> dict:
-    doc = fill_defaults(load_json(Path(args.draft)), cfg, dt.date.today())
-    problems = validate(doc, root)
+def pdf_out(args, default_name: str) -> Path:
+    """Where the PDF goes: --out, else a fresh temporary folder (the caller uploads it to the
+    register and may delete it; nothing here is kept)."""
+    if args.out:
+        return Path(args.out).resolve()
+    return Path(tempfile.mkdtemp(prefix="say-invoice-")) / default_name
+
+
+def slug(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", str(text)).strip("-") or "draft"
+
+
+def prepared(job: dict) -> dict:
+    doc = fill_defaults(job_part(job, "draft", "the draft from the conversation"),
+                        job["config"], dt.date.today())
+    problems = validate(doc, job)
     if problems:
         emit({"ok": False, "problems": problems})
         sys.exit(2)
     return doc
 
 
-def cmd_setup(args) -> None:
-    """Scaffold a workspace in the given folder; never overwrites anything."""
-    root = Path(args.root or os.getcwd()).resolve()
-    existing = next((p for p in [root, *root.parents] if (p / CONFIG_NAME).is_file()), None)
-    if existing and existing != root:
-        die(f"{existing} is already a say-invoice workspace (this folder is inside it)")
-    created = []
-    cfg = root / CONFIG_NAME
-    if not cfg.exists():
-        write_json(cfg, {"issuer": {"name": "", "address": []}, "currency": "", "payment": {}})
-        created.append(CONFIG_NAME)
-    for d in ("clauses", "drafts"):
-        (root / d).mkdir(exist_ok=True)
-        if d != "drafts" and not any((root / d).iterdir()):
-            (root / d / ".gitkeep").touch()
-            created.append(f"{d}/")
-    if not (root / TEMPLATE_REL).is_file():
-        copy_template(root)
-        created.append(TEMPLATE_REL)
-    gi = root / ".gitignore"
-    lines = gi.read_text(encoding="utf-8").splitlines() if gi.exists() else []
-    if "drafts/" not in lines:
-        gi.write_text("\n".join(lines + ["drafts/"]) + "\n", encoding="utf-8")
-        created.append(".gitignore (drafts/)")
-    emit({"ok": True, "root": str(root), "created": created})
-
-
 def cmd_labels(args) -> None:
     """Every label key with its English text, for translating the documents into a language
     that is not built in. Save the translations as "labels" in the config."""
-    root = find_root(Path(args.root or os.getcwd()))
-    cfg = load_config(root)
+    cfg = load_job(args.job)["config"]
     lang = str(cfg.get("language") or "en").lower()
     emit({"ok": True, "language": lang, "built_in": sorted(LABELS),
           "english": LABELS["en"], **label_gaps(cfg)})
 
 
 def cmd_status(args) -> None:
-    root = find_root(Path(args.root or os.getcwd()))
-    cfg = load_config(root)
-    issuer, pay = cfg.get("issuer", {}), cfg.get("payment", {})
-    missing = [k for k, ok in [
-        ("issuer.name", issuer.get("name")), ("issuer.short_name", issuer.get("short_name")),
-        ("issuer.address", issuer.get("address")),
-        ("currency", cfg.get("currency")), ("payment (needed for invoices)", pay)] if not ok]
+    job = load_job(args.job)
+    cfg = job["config"]
     try:
         browser = browser_path()
     except UserError as e:
         browser = f"MISSING: {e}"
     emit({
-        "root": str(root),
-        "missing_required": missing,
-        "not_yet_decided": [k for k in ("numbering", "defaults", "git") if not cfg.get(k)],
-        "clauses": sorted(p.stem for p in (root / "clauses").glob("*.md")) if (root / "clauses").is_dir() else [],
-        "issued": {t: len(issued_docs(root, t)) for t in FOLDERS},
+        "ok": True,
+        "missing": [s["field"] for s in setup_steps(cfg, "invoice")],
+        "not_yet_decided": [k for k in ("numbering", "defaults") if not cfg.get(k)],
+        "counters": job.get("counters") or {},
         "language": str(cfg.get("language") or "en").lower(),
         "labels_untranslated": len(label_gaps(cfg)["untranslated"]),
         "browser": browser,
-        "template": template_state(root),
+        "template": template_state(job),
+        "plugin_version": plugin_version(),
     })
 
 
 def cmd_missing(args) -> None:
     """What the user still has to decide, as numbered steps. Ask one step per message and save
     each answer with 'config set' before asking the next; the numbering comes from this call."""
-    root = find_root(Path(args.root or os.getcwd()))
-    steps = setup_steps(load_config(root), args.for_type)
+    steps = setup_steps(load_job(args.job)["config"], args.for_type)
     emit({"ok": True, "for": args.for_type or "any document",
           "complete": not steps, "steps": steps})
 
 
 def cmd_config(args) -> None:
-    """Set one config value, validated, without rewriting the rest of say-invoice.json."""
-    root = find_root(Path(args.root or os.getcwd()))
-    cfg = load_config(root)
+    """Validate one config value and print the whole updated config, to be written back to
+    meta/config. Nothing is saved here."""
+    cfg = load_job(args.job)["config"]
     field = args.field
+    if field == "issuer.logo":
+        die("A logo is not a config value: run 'logo <file>' and keep its data_uri in meta/logo")
     if field.startswith("payment."):
         key = field.split(".", 1)[1]
         if key not in PAYMENT_KEYS:
@@ -1097,66 +1079,77 @@ def cmd_config(args) -> None:
         kind = SETTABLE[field]
     else:
         die(f"'{field}' cannot be set this way. Settable: {', '.join(sorted(SETTABLE))}, "
-            f"payment.<{'|'.join(PAYMENT_KEYS)}>. Edit say-invoice.json for anything else.")
+            f"payment.<{'|'.join(PAYMENT_KEYS)}>. Edit the config object for anything else.")
     value = coerce_setting(field, kind, args.value)
     cfg_set(cfg, field, value)
-    write_json(root / CONFIG_NAME, cfg)
-    emit({"ok": True, "field": field, "value": value,
-          "still_missing": [s["field"] for s in setup_steps(cfg, args.for_type)]})
+    emit({"ok": True, "field": field, "value": value, "config": cfg,
+          "still_missing": [s["field"] for s in setup_steps(cfg, args.for_type)],
+          "write_back": "update meta/config with this config and rev + 1 (compare-and-set)"})
+
+
+def cmd_logo(args) -> None:
+    """A logo file as the data: URI the register keeps in meta/logo."""
+    uri = logo_data_uri(args.file)
+    emit({"ok": True, "data_uri": uri, "bytes": len(uri),
+          "write_back": "set meta/logo to {data_uri}, and issuer.logo to \"meta/logo\" in the config"})
 
 
 def cmd_template(args) -> None:
-    """Which template the workspace renders with; --copy puts an editable copy in it. The copy
-    belongs to the user: plugin updates never touch it."""
-    root = find_root(Path(args.root or os.getcwd()))
-    if not args.copy:
-        emit({"ok": True, **template_state(root)})
+    """The template in use; --print-plugin writes the shipped template to a file to start an
+    edit from. The user's copy lives in the register; plugin updates never touch it."""
+    if args.print_plugin:
+        out = Path(args.print_plugin)
+        out.write_text(plugin_template(), encoding="utf-8")
+        emit({"ok": True, "written": str(out), "plugin_template_sha256": sha256_text(plugin_template()),
+              "plugin_version": plugin_version()})
         return
-    own, backup = root / TEMPLATE_REL, None
-    if own.is_file():
-        if not args.force:
-            die(f"{TEMPLATE_REL} already exists - edit it. To start over from the template the "
-                "plugin ships, pass --force (your copy is kept as .bak).")
-        backup = own.parent / (own.name + ".bak")
-        shutil.copyfile(own, backup)
-    copy_template(root)
-    emit({"ok": True, "copied": TEMPLATE_REL, "from": str(TEMPLATE),
-          "backup": str(backup) if backup else None, **template_state(root)})
+    if args.stamp:
+        html_text = Path(args.stamp).read_text(encoding="utf-8")
+        missing = placeholders_in(plugin_template()) - placeholders_in(html_text)
+        emit({"ok": True, "meta_template": {
+            "sha256": sha256_text(html_text), "updated": dt.date.today().isoformat(),
+            "plugin_version": plugin_version(),
+            "plugin_template_sha256": sha256_text(plugin_template())},
+            "missing_placeholders": sorted(missing),
+            "write_back": "set meta/template to meta_template plus html (the file text)"})
+        return
+    emit({"ok": True, **template_state(load_job(args.job))})
 
 
 def cmd_next_number(args) -> None:
-    root = find_root(Path(args.root or os.getcwd()))
     d = parse_date(args.date, "--date") if args.date else dt.date.today()
-    emit({"type": args.type, "next": next_number(root, load_config(root), args.type, d)})
+    number, _ = next_number(load_job(args.job), args.type, d)
+    emit({"type": args.type, "next": number})
 
 
 def cmd_totals(args) -> None:
-    root = find_root(Path(args.root or os.getcwd()))
-    doc = prepared(args, root, load_config(root))
-    emit({"ok": True, "totals": compute(doc)})
+    emit({"ok": True, "totals": compute(prepared(load_job(args.job)))})
 
 
 def cmd_preview(args) -> None:
     """Draft PDF, nothing issued or numbered. Missing seller/buyer/payment data is listed in
     "missing" and left empty, or shown as highlighted placeholders with --placeholders (a
     sample of where everything goes). Only items and tax must be complete."""
-    root = find_root(Path(args.root or os.getcwd()))
-    cfg = load_config(root)
-    doc = fill_defaults(load_json(Path(args.draft)), cfg, dt.date.today())
+    job = load_job(args.job)
+    cfg = job["config"]
+    doc = fill_defaults(job_part(job, "draft", "the draft"), cfg, dt.date.today())
     missing = fill_placeholders(doc, cfg, show=args.placeholders)
-    problems = validate(doc, root, draft=True)
+    problems = validate(doc, job, draft=True)
     if problems:
         emit({"ok": False, "problems": problems, "missing": missing})
         sys.exit(2)
-    out = root / "drafts" / (Path(args.draft).stem + ".pdf")
-    render_pdf(show_placeholders(build_html(doc, root, cfg, draft=True)), out)
+    out = pdf_out(args, "draft.pdf")
+    render_pdf(show_placeholders(build_html(doc, job, cfg, draft=True)), out)
     emit({"ok": True, "pdf": str(out), "missing": missing, "totals": compute(doc)})
 
 
 def cmd_issue(args) -> None:
-    root = find_root(Path(args.root or os.getcwd()))
-    cfg = load_config(root)
-    doc = prepared(args, root, cfg)
+    """Number and freeze a draft and render its PDF. Prints the issued document, the counters
+    and the row to write back - all in one atomic, compare-and-set write. Until that write
+    succeeds the number is not real."""
+    job = load_job(args.job)
+    cfg = job["config"]
+    doc = prepared(job)
     if doc.get("number"):
         die("The draft already has a number; numbers are assigned only by 'issue'")
     issue = parse_date(doc["issue_date"], "issue_date")
@@ -1168,83 +1161,56 @@ def cmd_issue(args) -> None:
     doc["fx_rule"] = cfg.get("fx_rule") if doc.get("fx") else None
     if doc["fx_rule"] is None:
         doc.pop("fx_rule")
-    doc["number"] = next_number(root, cfg, doc["type"], issue)
+    doc["number"], counters = next_number(job, doc["type"], issue)
     doc["issued_at"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
     doc["totals"] = compute(doc)
     doc["status"] = "issued"
-    folder = year_folder(root, doc["type"], issue.year)
-    jpath, ppath = folder / f"{doc['number']}.json", folder / f"{doc['number']}.pdf"
-    if jpath.exists() or ppath.exists():
-        die(f"{jpath} already exists; refusing to overwrite an issued document")
-    render_pdf(build_html(doc, root, cfg, draft=False), ppath)
-    write_json(jpath, doc)
-    if not args.keep_draft:
-        Path(args.draft).unlink(missing_ok=True)
-        (root / "drafts" / (Path(args.draft).stem + ".pdf")).unlink(missing_ok=True)
-    emit({"ok": True, "number": doc["number"], "json": str(jpath.relative_to(root)),
-          "pdf": str(ppath.relative_to(root)), "total": fmt_money(Decimal(doc["totals"]["total"]), doc["currency"])})
-
-
-def find_issued(root: Path, number: str) -> tuple[dict, Path]:
-    for t in FOLDERS:
-        for folder in type_folders(root, t):
-            p = folder / f"{number}.json"
-            if p.is_file():
-                return load_json(p), p
-    die(f"No issued document numbered {number}")
+    out = pdf_out(args, f"{slug(doc['number'])}.pdf")
+    render_pdf(build_html(doc, job, cfg, draft=False), out)
+    folder = FOLDERS[doc["type"]]
+    emit({"ok": True, "number": doc["number"], "pdf": str(out),
+          "total": fmt_money(Decimal(doc["totals"]["total"]), doc["currency"]),
+          "counters": counters,
+          "row_path": f"{folder}/{doc['number']}",
+          "row": {"number": doc["number"], "issue_date": doc["issue_date"],
+                  "buyer": None if is_retail(doc) else (doc.get("buyer") or {}).get("name"),
+                  "total": doc["totals"]["total"], "currency": doc["currency"], "data": doc},
+          "write_back": "one atomic write: update meta/config {counters, rev + 1} with the "
+                        "version you read, and set the row (new document, no version)"})
 
 
 def cmd_from_quote(args) -> None:
-    root = find_root(Path(args.root or os.getcwd()))
-    q, _ = find_issued(root, args.number)
+    q = job_part(load_job(args.job), "document", "the issued quote (quotes/<number>.data)")
     if q.get("type") != "quote":
-        die(f"{args.number} is not a quote")
+        die(f"{q.get('number')} is not a quote")
     draft = {"type": "invoice", "reference": f"Quote {q['number']}", "currency": q["currency"],
              "buyer": q["buyer"], "items": q["items"]}
     for k in ("fx", "notes", "supply_date"):
         if q.get(k):
             draft[k] = q[k]
-    out = root / "drafts" / f"invoice-from-{q['number']}.json"
-    if out.exists():
-        die(f"{out.relative_to(root)} already exists")
-    write_json(out, draft)
-    emit({"ok": True, "draft": str(out.relative_to(root)),
+    emit({"ok": True, "draft": draft, "slug": f"invoice-from-{slug(q['number'])}",
           "check": "Confirm with the user: fx rates and dates may need refreshing for the invoice."})
 
 
 def cmd_render(args) -> None:
-    root = find_root(Path(args.root or os.getcwd()))
-    cfg = load_config(root)
-    doc, jpath = find_issued(root, args.number)
-    out = jpath.with_suffix(".pdf")
-    tmp = out.with_suffix(".rerender.pdf")
-    render_pdf(build_html(doc, root, cfg, draft=False), tmp)
-    tmp.replace(out)
-    emit({"ok": True, "pdf": str(out.relative_to(root))})
-
-
-def cmd_list(args) -> None:
-    root = find_root(Path(args.root or os.getcwd()))
-    rows = []
-    for t in FOLDERS:
-        if args.type and args.type != t:
-            continue
-        for d in issued_docs(root, t):
-            rows.append({"type": t, "number": d.get("number"), "issue_date": d.get("issue_date"),
-                         "buyer": (d.get("buyer") or {}).get("name"),
-                         "total": d.get("totals", {}).get("total"), "currency": d.get("currency"),
-                         "path": d["_path"]})
-    emit(rows)
+    """Re-render an issued document from its frozen data, with the current template."""
+    job = load_job(args.job)
+    doc = job_part(job, "document", "the issued document (invoices/<number>.data)")
+    if doc.get("status") != "issued" or not doc.get("number"):
+        die("'document' is not an issued document")
+    out = pdf_out(args, f"{slug(doc['number'])}.pdf")
+    render_pdf(build_html(doc, job, job["config"], draft=False), out)
+    emit({"ok": True, "number": doc["number"], "pdf": str(out)})
 
 
 def cmd_items(args) -> None:
-    """Items used before, derived from issued invoices and quotes (newest first): description,
+    """Items used before, from the issued documents in the job (newest first): description,
     unit, price, currency, tax rate and clause, last buyer and date. No separate catalog to
-    keep in sync; the issued documents are the record (and travel with the chat-mode register)."""
-    root = find_root(Path(args.root or os.getcwd()))
+    keep in sync; the issued documents in the register are the record."""
+    job = load_job(args.job)
+    docs = [d.get("data", d) if isinstance(d, dict) else {} for d in (job.get("documents") or [])]
     q = (args.buyer or "").lower()
     found = {}
-    docs = [d for t in FOLDERS for d in issued_docs(root, t)]
     docs.sort(key=lambda d: (d.get("issue_date", ""), d.get("number", "")), reverse=True)
     for d in docs:
         buyer = (d.get("buyer") or {}).get("name", "")
@@ -1266,109 +1232,40 @@ def cmd_items(args) -> None:
     emit(list(found.values()))
 
 
-BUNDLE_SCHEMA = "say-invoice/1"
-
-
-def cmd_export(args) -> None:
-    """Everything that must survive the session, as one JSON bundle: config, clauses, issued
-    documents and the workspace's own template (drafts and PDFs excluded: drafts are scratch,
-    PDFs are re-rendered from the frozen JSON with 'render')."""
-    root = find_root(Path(args.root or os.getcwd()))
-    cdir = root / "clauses"
-    bundle = {
-        "schema": BUNDLE_SCHEMA,
-        "exported_at": dt.datetime.now().astimezone().isoformat(timespec="seconds"),
-        "config": load_config(root),
-        "clauses": {p.stem: p.read_text(encoding="utf-8") for p in sorted(cdir.glob("*.md"))} if cdir.is_dir() else {},
-    }
-    if (root / TEMPLATE_REL).is_file():
-        bundle["template"] = (root / TEMPLATE_REL).read_text(encoding="utf-8")
-    for t, folder in FOLDERS.items():
-        bundle[folder] = {d["number"]: {k: v for k, v in d.items() if k != "_path"}
-                          for d in issued_docs(root, t) if d.get("number")}
-    if args.out:
-        write_json(Path(args.out), bundle)
-        emit({"ok": True, "out": args.out, "issued": {f: len(bundle[f]) for f in FOLDERS.values()}})
-    else:
-        emit(bundle)
-
-
-def cmd_import(args) -> None:
-    """Load a bundle into the workspace. The bundle is authoritative for config, clauses and the
-    template; issued documents are added, and an existing one that differs is refused, never
-    overwritten."""
-    bundle = load_json(Path(args.bundle))
-    if bundle.get("schema") != BUNDLE_SCHEMA:
-        die(f"Not a say-invoice bundle (schema '{bundle.get('schema')}', expected '{BUNDLE_SCHEMA}')")
-    root = Path(args.root or os.getcwd()).resolve()
-    if not (root / CONFIG_NAME).is_file():
-        cmd_setup_quiet(root)
-    if not isinstance(bundle.get("config"), dict):
-        die("Bundle has no config object")
-    write_json(root / CONFIG_NAME, bundle["config"])
-    if isinstance(bundle.get("template"), str) and bundle["template"].strip():
-        write_template(root, bundle["template"], "bundle")
-    for cid, text in (bundle.get("clauses") or {}).items():
-        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", cid):
-            die(f"Bad clause id in bundle: '{cid}'")
-        (root / "clauses").mkdir(exist_ok=True)
-        (root / "clauses" / f"{cid}.md").write_text(text, encoding="utf-8")
-    added, same = [], 0
-    for t, folder in FOLDERS.items():
-        for number, doc in (bundle.get(folder) or {}).items():
-            if doc.get("number") != number or doc.get("type") != t:
-                die(f"Bundle entry {folder}/{number} does not match its own number/type")
-            year = str(doc.get("issue_date", ""))[:4]
-            if not re.fullmatch(r"\d{4}", year):
-                die(f"{number}: issue_date missing or malformed")
-            jpath = year_folder(root, t, int(year)) / f"{number}.json"
-            if jpath.exists():
-                if load_json(jpath) != doc:
-                    die(f"{jpath.relative_to(root)} exists and differs from the bundle; refusing to overwrite")
-                same += 1
-                continue
-            write_json(jpath, doc)
-            added.append(number)
-    emit({"ok": True, "root": str(root), "added": added, "unchanged": same,
-          "clauses": sorted((bundle.get("clauses") or {}).keys()),
-          "template": template_state(root),
-          "note": "PDFs are not in the bundle; run 'render <number>' when one is needed."})
-
-
-def cmd_setup_quiet(root: Path) -> None:
-    write_json(root / CONFIG_NAME, {"issuer": {"name": "", "address": []}, "currency": "", "payment": {}})
-    for d in ("clauses", "drafts"):
-        (root / d).mkdir(exist_ok=True)
-
-
 def main() -> None:
     ap = argparse.ArgumentParser(prog="sayinv", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--root", help="workspace folder (default: search upward from cwd)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("setup").set_defaults(fn=cmd_setup)
-    sub.add_parser("status").set_defaults(fn=cmd_status)
-    sub.add_parser("labels").set_defaults(fn=cmd_labels)
-    p = sub.add_parser("missing")
+    def with_job(p, required=True):
+        p.add_argument("--job", required=required,
+                       help="the job file: what this command needs from the register")
+        return p
+
+    with_job(sub.add_parser("status")).set_defaults(fn=cmd_status)
+    with_job(sub.add_parser("labels")).set_defaults(fn=cmd_labels)
+    p = with_job(sub.add_parser("missing"))
     p.add_argument("--for", dest="for_type", choices=["invoice", "quote"],
                    help="also include what that document type needs")
     p.set_defaults(fn=cmd_missing)
     p = sub.add_parser("config")
     cs = p.add_subparsers(dest="config_cmd", required=True)
-    s = cs.add_parser("set")
+    s = with_job(cs.add_parser("set"))
     s.add_argument("field", help="e.g. issuer.short_name, currency, payment.iban")
     s.add_argument("value", nargs="+", help="the value; several arguments become several lines")
     s.add_argument("--for", dest="for_type", choices=["invoice", "quote"],
                    help="which document type the remaining steps are for")
     s.set_defaults(fn=cmd_config)
-    p = sub.add_parser("template")
-    p.add_argument("--copy", action="store_true",
-                   help="put an editable copy of the plugin's template in the workspace")
-    p.add_argument("--force", action="store_true",
-                   help="with --copy: replace an existing copy (kept as document.html.bak)")
+    p = sub.add_parser("logo")
+    p.add_argument("file")
+    p.set_defaults(fn=cmd_logo)
+    p = with_job(sub.add_parser("template"), required=False)
+    p.add_argument("--print-plugin", metavar="FILE",
+                   help="write the plugin's template to FILE, to start an edit from")
+    p.add_argument("--stamp", metavar="FILE",
+                   help="describe an edited template FILE as the meta/template entry")
     p.set_defaults(fn=cmd_template)
-    p = sub.add_parser("next-number")
+    p = with_job(sub.add_parser("next-number"))
     p.add_argument("type", choices=list(FOLDERS))
     p.add_argument("--date")
     p.set_defaults(fn=cmd_next_number)
@@ -1378,38 +1275,27 @@ def main() -> None:
     p.add_argument("--date", help="YYYY-MM-DD; default: latest (ECB: last 90 days only)")
     p.add_argument("--source", default="ecb", help="rate provider: ecb (default) or hnb")
     p.set_defaults(fn=cmd_fx)
-    for name, fn in (("totals", cmd_totals), ("preview", cmd_preview)):
-        p = sub.add_parser(name)
-        p.add_argument("draft")
-        if name == "preview":
-            p.add_argument("--placeholders", action="store_true",
-                           help="mark missing seller/buyer/payment data with placeholders (a sample)")
-        p.set_defaults(fn=fn)
-    p = sub.add_parser("issue")
-    p.add_argument("draft")
+    with_job(sub.add_parser("totals")).set_defaults(fn=cmd_totals)
+    p = with_job(sub.add_parser("preview"))
+    p.add_argument("--placeholders", action="store_true",
+                   help="mark missing seller/buyer/payment data with placeholders (a sample)")
+    p.add_argument("--out", help="PDF path (default: a new temporary folder)")
+    p.set_defaults(fn=cmd_preview)
+    p = with_job(sub.add_parser("issue"))
     p.add_argument("--allow-date", action="store_true", help="accept an issue_date other than today")
-    p.add_argument("--keep-draft", action="store_true")
+    p.add_argument("--out", help="PDF path (default: a new temporary folder)")
     p.set_defaults(fn=cmd_issue)
-    p = sub.add_parser("from-quote")
-    p.add_argument("number")
-    p.set_defaults(fn=cmd_from_quote)
-    p = sub.add_parser("render")
-    p.add_argument("number")
+    with_job(sub.add_parser("from-quote")).set_defaults(fn=cmd_from_quote)
+    p = with_job(sub.add_parser("render"))
+    p.add_argument("--out", help="PDF path (default: a new temporary folder)")
     p.set_defaults(fn=cmd_render)
-    p = sub.add_parser("list")
-    p.add_argument("--type", choices=list(FOLDERS))
-    p.set_defaults(fn=cmd_list)
-    p = sub.add_parser("items")
+    p = with_job(sub.add_parser("items"))
     p.add_argument("--buyer", help="only items billed to buyers whose name contains this")
     p.set_defaults(fn=cmd_items)
-    p = sub.add_parser("export")
-    p.add_argument("--out", help="write the bundle to this file instead of stdout")
-    p.set_defaults(fn=cmd_export)
-    p = sub.add_parser("import")
-    p.add_argument("bundle")
-    p.set_defaults(fn=cmd_import)
 
     args = ap.parse_args()
+    if args.cmd == "template" and not (args.print_plugin or args.stamp or args.job):
+        ap.error("template needs --job, --print-plugin or --stamp")
     try:
         args.fn(args)
     except UserError as e:

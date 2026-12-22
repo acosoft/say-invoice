@@ -1,9 +1,30 @@
-# File formats
+# Formats
 
-All files are JSON (UTF-8). Amounts are decimal strings or numbers; prices are **net**
+All data is JSON (UTF-8) and lives in the register artifact — see [register.md](register.md)
+for where each piece is stored. Amounts are decimal strings or numbers; prices are **net**
 (before tax). Dates are `YYYY-MM-DD`.
 
-## say-invoice.json (config)
+## Job file (input to every engine command)
+
+```json
+{
+  "config":    { "schema": "say-invoice/1", "rev": 4, "counters": {}, "config": {} },
+  "counters":  { "invoice": { "2026": 7 } },
+  "clauses":   { "eu-reverse-charge": "---\ntitle: ...\n---\nReverse charge: ..." },
+  "template":  { "html": "<!DOCTYPE html>...", "sha256": "..." },
+  "logo":      "data:image/png;base64,...",
+  "draft":     { },
+  "document":  { },
+  "documents": [ { } ],
+  "numbers":   [ "INV-2026-0001" ]
+}
+```
+
+`config` is the `meta/config` document as read (or just its inner `config`); `counters` is
+taken from it when not given separately. Only what the command needs has to be there (table in
+SKILL.md). `numbers` only seeds the counters of a register that predates them.
+
+## Config (`meta/config.config`)
 
 ```json
 {
@@ -16,7 +37,7 @@ All files are JSON (UTF-8). Amounts are decimal strings or numbers; prices are *
     "phone": "+385 1 000 0000",
     "website": "example.com",
     "extra": {"Wisetag": "@examplestudio"},
-    "logo": "logo.png"
+    "logo": "meta/logo"
   },
   "language": "en",
   "tax_id_label": "OIB",
@@ -41,8 +62,7 @@ All files are JSON (UTF-8). Amounts are decimal strings or numbers; prices are *
   "defaults": { "payment_terms_days": 14, "quote_valid_days": 30 },
   "numbering": { "invoice": "INV-{YYYY}-{NNNN}", "quote": "Q-{YYYY}-{NNNN}" },
   "date_format": "%d %b %Y",
-  "footer": "Optional line printed at the bottom of every document.",
-  "git": "ask"
+  "footer": "Optional line printed at the bottom of every document."
 }
 ```
 
@@ -62,22 +82,24 @@ first needed. Other `payment` keys the template prints: `account_number`, `routi
 
 **Numbering tokens:** `{YYYY}` / `{YY}` year of the issue date, `{N…}` the sequence, zero-padded
 to the number of `N`s. With a year token the sequence restarts every year; without one it never
-restarts. Invoices and quotes have independent sequences. The next number is always derived
-from the issued files — there is no counter to drift.
+restarts. Invoices and quotes have independent sequences. The last number used is kept in
+`meta/config.counters` and moves only together with the new document, in one compare-and-set
+write (references/register.md "Issuing").
 
 ### Writing the config
 
-`config set <field> <value>` writes one value and validates it, instead of rewriting the whole
-file: `issuer.*`, `country`, `currency`, `language`, `tax_id_label`, `tax_name`, `footer`,
-`date_format`, `git`, `defaults.payment_terms_days`, `defaults.quote_valid_days`,
-`numbering.invoice`, `numbering.quote` and `payment.<account_holder|bank|iban|swift|
+`config set <field> <value>` validates one value and prints the whole updated config, which you
+write back to `meta/config`: `issuer.*` (not `logo`), `country`, `currency`, `language`,
+`tax_id_label`, `tax_name`, `footer`, `date_format`, `defaults.payment_terms_days`,
+`defaults.quote_valid_days`, `numbering.invoice`, `numbering.quote` and `payment.<account_holder|bank|iban|swift|
 account_number|routing|instructions>`. An address takes one argument per line. Everything else
-(`fx_rule`, `labels`, `issuer.extra`) is written to `say-invoice.json` directly.
+(`fx_rule`, `labels`, `issuer.extra`) you change in the config object directly before writing
+it back. A logo goes through `logo <file>` into `meta/logo`.
 
 `missing [--for invoice|quote]` lists what is still empty as numbered steps, each with the
 question to ask; `SETUP_STEPS` in `scripts/sayinv.py` holds that order and wording.
 
-## Draft (drafts/<slug>.json)
+## Draft (`drafts/<slug>.data`)
 
 ```json
 {
@@ -122,44 +144,43 @@ question to ask; `SETUP_STEPS` in `scripts/sayinv.py` holds that order and wordi
   (`from` = item currency, `to` = document currency), taken from the engine's `fx` output. It
   must come from the config's `fx_rule.provider` unless it has an `override_reason`.
 - `tax_rate` is a percentage (0–100) and is **required** on every item; `0` requires
-  `tax_clause` pointing to `clauses/<id>.md`, e.g.
+  `tax_clause` naming a clause in the register (`clauses/<id>`), e.g.
   `"tax_rate": 0, "tax_clause": "eu-reverse-charge"`.
 - `fields` (optional): extra label/value pairs printed under the dates, in order. Only what the
   user asks for; nothing is added by default.
 - `notes` and `payment.instructions` are free text; `{number}` is replaced by the document number.
 - Never put `number` in a draft — `issue` assigns it.
 
-## Issued document (<YYYY>/invoices/<number>.json)
+## Issued document (`invoices/<number>.data`)
 
 The draft plus: `number`, `issued_at` (timestamp), `status: "issued"`, `seller` (a snapshot of
 `issuer` + `payment` at issue time, so later config changes never alter old documents) and
 `totals` (per-line amounts, tax per rate, net, tax total, total). Treat it as read-only.
 
-## templates/document.html (the workspace's own copy of the PDF template)
+## Clause (`clauses/<id>.md`)
 
-Copied from the plugin by `setup`; it renders every document of that workspace and is never
-touched by a plugin update. `{{name}}` markers are filled by the engine — `logo`, `issuer_name`,
-`buyer_lines`, `doc_title`, `number`, `meta`, `rows`, `sums`, `total`, `notes`, `footer`,
-`watermark`, `title`, `lang` and the column labels `l_description`, `l_qty`, `l_amount`. Removing
-a marker removes that data from the PDF; unknown markers are left in the HTML as written.
-
-`templates/.source.json` records where the copy came from, so `status` and `template` can tell
-an edited copy from a plugin-side change:
-
-```json
-{ "source": "plugin",          // "plugin" (setup / template --copy) or "bundle" (import)
-  "sha256": "<hash of document.html as it was written>",
-  "plugin_template_sha256": "<hash of the template the plugin shipped then>",
-  "plugin_version": "0.2.0", "written": "2026-11-28" }
+```markdown
+---
+title: EU B2B reverse charge
+legal_basis: Article 196, Council Directive 2006/112/EC
+source: https://eur-lex.europa.eu/...
+confirmed: 2026-11-23
+---
+Reverse charge: VAT to be accounted for by the recipient (Article 196, Directive 2006/112/EC).
 ```
 
-`edited_since` compares the file with `sha256`; `plugin_ships_a_newer_template` compares
-`plugin_template_sha256` with the template in the plugin, and only for `source: "plugin"` — a
-template that came from a bundle is not "behind" the plugin's. Delete the file and those two
-checks go quiet; rendering is unaffected.
+The text after the frontmatter is printed on the document.
 
-An `export` bundle carries the workspace's template as a `"template"` string (the file text) and
-`import` installs it, which is how a custom layout survives a backup or a claude.ai chat.
+## Document template (`meta/template.html`)
+
+The plugin's `templates/document.html` unless the user has their own. `{{name}}` markers are
+filled by the engine — `logo`, `issuer_name`, `issuer_lines`, `buyer_lines`, `doc_title`,
+`number`, `meta`, `rows`, `sums`, `total`, `notes`, `footer`, `watermark`, `title`, `lang` and
+the column labels `l_description`, `l_qty`, `l_amount`. Removing a marker removes that data
+from the PDF; unknown markers are left in the HTML as written.
+
+`plugin_template_sha256` records which shipped template the user's copy was made from, so
+`template` can tell when the plugin has since shipped a different one.
 
 ## Rounding
 
